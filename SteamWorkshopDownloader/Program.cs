@@ -71,11 +71,13 @@ namespace SteamWorkshopDownloader
             modFolder.IsRequired = true;
             var configPlayer = new Option<FileInfo?>(name: "--configplayerfile", description: "The config player file.");
             configPlayer.IsRequired = true;
+            var dlcFolder = new Option<DirectoryInfo?>(name: "--dlcfolder", description: "Optional DLC folder. Every package in it is also added to the config player file (as DLC/<name>/filelist.xml).");
 
             var btSetConfigPlayer = new Command("btsetconfigplayer", "Goes through every single mod in the specified folder and adds them to the config_player.xml.")
             {
                 modFolder,
-                configPlayer
+                configPlayer,
+                dlcFolder
             };
 
             rootCommand.AddCommand(btSetConfigPlayer);
@@ -83,7 +85,8 @@ namespace SteamWorkshopDownloader
             var btSetConfigFromCollection = new Command("btsetconfigfromcollection", "Retrieves the collection and adds only the mods present in the collection to config_player_xml, in order.")
             {
                 collection,
-                configPlayer
+                configPlayer,
+                dlcFolder
             };
 
             rootCommand.AddCommand(btSetConfigFromCollection);
@@ -93,23 +96,53 @@ namespace SteamWorkshopDownloader
                 await DownloadCollection(steamcmd, steamappsFolder, gameId, collection, outputDirectory ?? new DirectoryInfo(Directory.GetCurrentDirectory()));
             }, steamCMDPath, steamappsFolder, gameId, collection, output);
 
-            btSetConfigPlayer.SetHandler(async (DirectoryInfo? modFolder, FileInfo? configPlayer) =>
+            btSetConfigPlayer.SetHandler(async (DirectoryInfo? modFolder, FileInfo? configPlayer, DirectoryInfo? dlcFolder) =>
             {
                 if (!modFolder.Exists || !configPlayer.Exists) { return; }
 
-                await BTSetConfigPlayer(modFolder, configPlayer);
-            }, modFolder, configPlayer);
+                await BTSetConfigPlayer(modFolder, configPlayer, dlcFolder);
+            }, modFolder, configPlayer, dlcFolder);
 
-            btSetConfigFromCollection.SetHandler(async (string collection, FileInfo? configPlayer) =>
+            btSetConfigFromCollection.SetHandler(async (string collection, FileInfo? configPlayer, DirectoryInfo? dlcFolder) =>
             {
                 if (!configPlayer.Exists) { return; }
-                await BTSetConfigFromCollection(collection, configPlayer);
-            }, collection, configPlayer);
+                await BTSetConfigFromCollection(collection, configPlayer, dlcFolder);
+            }, collection, configPlayer, dlcFolder);
 
             return await rootCommand.InvokeAsync(args);
         }
 
-        public static async Task BTSetConfigFromCollection(string collection, FileInfo configPlayer)
+        static List<string> GetPackagePaths(DirectoryInfo folder, string prefix)
+        {
+            List<string> packagePaths = new List<string>();
+
+            foreach (DirectoryInfo subFolder in folder.GetDirectories())
+            {
+                if (!File.Exists(Path.Combine(subFolder.FullName, "filelist.xml")))
+                {
+                    continue;
+                }
+
+                packagePaths.Add($"{prefix}/{subFolder.Name}/filelist.xml");
+            }
+
+            return packagePaths;
+        }
+
+        static List<string> GetDLCPackagePaths(DirectoryInfo? dlcFolder)
+        {
+            if (dlcFolder == null) { return new List<string>(); }
+
+            if (!dlcFolder.Exists)
+            {
+                Logger.Log($"DLC folder {dlcFolder.FullName} does not exist, skipping DLC packages.", ConsoleColor.Yellow);
+                return new List<string>();
+            }
+
+            return GetPackagePaths(dlcFolder, "DLC");
+        }
+
+        public static async Task BTSetConfigFromCollection(string collection, FileInfo configPlayer, DirectoryInfo? dlcFolder = null)
         {
             if (collection.StartsWith("https://"))
             {
@@ -147,51 +180,22 @@ namespace SteamWorkshopDownloader
                 }
             }
 
-            // parse the configPlayer XML 
-            XmlDocument configPlayerDoc = new XmlDocument();
-            configPlayerDoc.Load(configPlayer.FullName);
+            List<string> packagePaths = itemIds.Select(itemId => $"LocalMods/{itemId}/filelist.xml").ToList();
+            packagePaths.AddRange(GetDLCPackagePaths(dlcFolder));
 
-            XmlNode node = configPlayerDoc.DocumentElement.SelectSingleNode("contentpackages/regularpackages");
-
-            // clear the regular packages
-            node.RemoveAll();
-
-            // add the new packages
-            foreach (string itemId in itemIds)
-            {
-                XmlElement package = configPlayerDoc.CreateElement("package");
-                package.SetAttribute("path", $"LocalMods/{itemId}/filelist.xml");
-
-                node.AppendChild(package);
-
-                Logger.Log($"Added {itemId} to the {configPlayer}");
-            }
-
-            // save to the file
-            configPlayerDoc.Save(configPlayer.FullName);
+            WriteConfigPlayer(configPlayer, packagePaths);
         }
 
-        public static async Task BTSetConfigPlayer(DirectoryInfo modFolder, FileInfo configPlayer)
+        public static async Task BTSetConfigPlayer(DirectoryInfo modFolder, FileInfo configPlayer, DirectoryInfo? dlcFolder = null)
         {
-            List<string> packagePaths = new List<string>();
+            List<string> packagePaths = GetPackagePaths(modFolder, "LocalMods");
+            packagePaths.AddRange(GetDLCPackagePaths(dlcFolder));
 
-            // Scan the modFolder for all the mods
-            DirectoryInfo[] modFolders = modFolder.GetDirectories();
+            WriteConfigPlayer(configPlayer, packagePaths);
+        }
 
-            for (int i = 0; i < modFolders.Length; i++)
-            {
-                var folder = modFolders[i];
-
-                FileInfo filelist = new FileInfo(Path.Combine(folder.FullName, "filelist.xml"));
-
-                if (!filelist.Exists)
-                {
-                    continue;
-                }
-
-                packagePaths.Add($"LocalMods/{folder.Name}/filelist.xml");
-            }
-
+        static void WriteConfigPlayer(FileInfo configPlayer, List<string> packagePaths)
+        {
 
             // parse the configPlayer XML 
             XmlDocument configPlayerDoc = new XmlDocument();
